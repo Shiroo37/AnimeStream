@@ -52,7 +52,7 @@ jobs:
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-        packages: platform-tools
+          packages: platform-tools
 
       - name: Access Secrets (local.properties)
         run: |
