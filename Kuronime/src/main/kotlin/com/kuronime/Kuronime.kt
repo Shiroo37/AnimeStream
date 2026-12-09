@@ -45,16 +45,16 @@ class Kuronime : MainAPI() {
     }
 
     override val mainPage = mainPageOf(
-        "$mainUrl/page/" to "New Episodes",
-        "$mainUrl/popular-anime/page/" to "Popular Anime",
-        "$mainUrl/movies/page/" to "Movies",
+        "$mainUrl/ongoing-anime?page=" to "Ongoing",
+        "$mainUrl/popular-anime?page=" to "Popular Anime",
+        "$mainUrl/movies?page=" to "Movies",
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
         val req = app.get(request.data + page)
         mainUrl = getBaseUrl(req.url)
         val document = req.document
-        val home = document.select("article").map { it.toSearchResult() }
+        val home = document.select("article").mapNotNull { it.toSearchResult() }
         return newHomePageResponse(request.name, home)
     }
 
@@ -72,16 +72,17 @@ class Kuronime : MainAPI() {
         }
     }
 
-    private fun Element.toSearchResult(): AnimeSearchResponse {
-        val href = getProperAnimeLink(fixUrlNull(this.selectFirst("a")?.attr("href")).toString())
-        val title = this.select(".bsuxtt, .tt > h4").text().trim()
-        val posterUrl = fixUrlNull(
-            this.selectFirst("img[src*='uploads'], img[data-src*='uploads']")?.let {
-                it.attr("src").ifEmpty { it.attr("data-src") }
-            }
-        )
-        val epNum = this.select(".ep").text().replace(Regex("\\D"), "").trim().toIntOrNull()
-        val tvType = getType(this.selectFirst(".bt > span")?.text().toString())
+    private fun Element.toSearchResult(): AnimeSearchResponse? {
+        val a = this.selectFirst("a[href*=/anime/]") ?: return null
+        val href = fixUrl(a.attr("href"))
+        val title = this.selectFirst("h3")?.text()?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: a.attr("aria-label").trim().takeIf { it.isNotBlank() }
+            ?: return null
+        val posterUrl = fixUrlNull(this.selectFirst("img")?.attr("src"))
+        val epNum = this.selectFirst("span[title='Episode yang sudah rilis']")
+            ?.text()?.replace(Regex("\\D"), "")?.trim()?.toIntOrNull()
+        val tvType = getType(this.selectFirst("span[class*=bg-type-]")?.text() ?: "")
         return newAnimeSearchResponse(title, href, tvType) {
             this.posterUrl = posterUrl
             addSub(epNum)
@@ -91,69 +92,50 @@ class Kuronime : MainAPI() {
     override suspend fun quickSearch(query: String): List<SearchResponse>? = search(query)
 
     override suspend fun search(query: String): List<SearchResponse>? {
-        mainUrl = app.get(mainUrl).url
-        return app.post(
-            "$mainUrl/wp-admin/admin-ajax.php", data = mapOf(
-                "action" to "ajaxy_sf",
-                "sf_value" to query,
-                "search" to "false"
-            ), headers = mapOf("X-Requested-With" to "XMLHttpRequest")
-        ).parsedSafe<Search>()?.anime?.firstOrNull()?.all?.mapNotNull {
-            newAnimeSearchResponse(
-                it.postTitle ?: "",
-                it.postLink ?: return@mapNotNull null,
-                TvType.Anime
-            ) {
-                this.posterUrl = it.postImage
-                addSub(it.postLatest?.toIntOrNull())
-            }
-        }
+        val req = app.get("$mainUrl/anime", params = mapOf("q" to query))
+        mainUrl = getBaseUrl(req.url)
+        return req.document.select("article").mapNotNull { it.toSearchResult() }
     }
 
     override suspend fun load(url: String): LoadResponse {
         val document = app.get(url).document
 
-        val title = document.selectFirst(".entry-title")?.text().toString().trim()
-        val poster = document.selectFirst(".wp-post-image")?.let {
-            it.attr("data-src").ifEmpty { it.attr("src") }
-        }
-        val tags = document.select(".infodetail > ul > li:nth-child(2) > a").map { it.text() }
-        val type = getType(
-            document.selectFirst(".infodetail > ul > li:nth-child(7)")?.ownText()
-                ?.removePrefix(":")?.lowercase()?.trim() ?: "tv"
-        )
-        val trailer = document.selectFirst("div.tply iframe")?.attr("data-src")
-        val year = Regex("\\d, (\\d*)").find(
-            document.select(".infodetail > ul > li:nth-child(5)").text()
-        )?.groupValues?.get(1)?.toIntOrNull()
-        val status = getStatus(
-            document.selectFirst(".infodetail > ul > li:nth-child(3)")?.ownText()
-                ?.replace(Regex("\\W"), "") ?: ""
-        )
-        val description = document.select("span.const > p").text()
-        val episodes = document.select("div.bixbox.bxcl > ul > li").mapNotNull {
-            val link = it.selectFirst("a")?.attr("href") ?: return@mapNotNull null
-            val name = it.selectFirst("a")?.text() ?: return@mapNotNull null
-            val episode = Regex("(\\d+[.,]?\\d*)").find(name)?.groupValues?.getOrNull(0)?.toIntOrNull()
-            newEpisode(link) { this.episode = episode }
-        }.reversed()
+        // Situs baru: data halaman ada di JSON <script data-page="app">
+        val json = document.selectFirst("script[data-page]")?.data()
+            ?: throw ErrorLoadingException("Data halaman tidak ditemukan")
+        val props = tryParseJson<KPage>(json)?.props
+        val anime = props?.anime ?: throw ErrorLoadingException("Data anime kosong")
 
-        val tracker = APIHolder.getTracker(listOf(title), TrackerType.getTypes(type), year, true)
+        val title = anime.title?.trim().takeUnless { it.isNullOrBlank() }
+            ?: throw ErrorLoadingException("Judul tidak ditemukan")
+        val type = getType(anime.type ?: "tv")
+        val status = getStatus(anime.status ?: "")
+        val tags = anime.genres.orEmpty().mapNotNull { it.label }
+
+        val episodes = props.episodes.orEmpty().mapNotNull { ep ->
+            val link = ep.href?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            newEpisode(fixUrl(link)) {
+                this.name = ep.title
+                this.episode = ep.number
+            }
+        }
+
+        val tracker = APIHolder.getTracker(listOf(title), TrackerType.getTypes(type), anime.year, true)
 
         return newAnimeLoadResponse(title, url, type) {
             engName = title
-            posterUrl = tracker?.image ?: poster
-            backgroundPosterUrl = tracker?.cover
-            this.year = year
+            posterUrl = tracker?.image ?: anime.poster
+            backgroundPosterUrl = tracker?.cover ?: anime.banner
+            this.year = anime.year
             addEpisodes(DubStatus.Subbed, episodes)
             showStatus = status
-            plot = description
-            addTrailer(trailer)
+            plot = anime.description
             this.tags = tags
             addMalId(tracker?.malId)
             addAniListId(tracker?.aniId?.toIntOrNull())
         }
     }
+
 
     override suspend fun loadLinks(
         data: String,
@@ -257,6 +239,37 @@ class Kuronime : MainAPI() {
     private fun getBaseUrl(url: String): String {
         return URI(url).let { "${it.scheme}://${it.host}" }
     }
+
+    // Model JSON halaman anime (situs baru)
+    data class KPage(
+        @JsonProperty("props") val props: KProps? = null,
+    )
+
+    data class KProps(
+        @JsonProperty("anime") val anime: KAnime? = null,
+        @JsonProperty("episodes") val episodes: List<KEpisode>? = null,
+    )
+
+    data class KAnime(
+        @JsonProperty("title") val title: String? = null,
+        @JsonProperty("poster") val poster: String? = null,
+        @JsonProperty("banner") val banner: String? = null,
+        @JsonProperty("type") val type: String? = null,
+        @JsonProperty("year") val year: Int? = null,
+        @JsonProperty("description") val description: String? = null,
+        @JsonProperty("status") val status: String? = null,
+        @JsonProperty("genres") val genres: List<KGenre>? = null,
+    )
+
+    data class KGenre(
+        @JsonProperty("label") val label: String? = null,
+    )
+
+    data class KEpisode(
+        @JsonProperty("number") val number: Int? = null,
+        @JsonProperty("title") val title: String? = null,
+        @JsonProperty("href") val href: String? = null,
+    )
 
     // Nilai Map nullable karena beberapa server bisa null di response
     data class Mirrors(
