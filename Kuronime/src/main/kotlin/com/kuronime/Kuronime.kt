@@ -127,8 +127,8 @@ class Kuronime : MainAPI() {
             document.select(".infodetail > ul > li:nth-child(5)").text()
         )?.groupValues?.get(1)?.toIntOrNull()
         val status = getStatus(
-            document.selectFirst(".infodetail > ul > li:nth-child(3)")!!.ownText()
-                .replace(Regex("\\W"), "")
+            document.selectFirst(".infodetail > ul > li:nth-child(3)")?.ownText()
+                ?.replace(Regex("\W"), "") ?: ""
         )
         val description = document.select("span.const > p").text()
         val episodes = document.select("div.bixbox.bxcl > ul > li").mapNotNull {
