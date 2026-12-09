@@ -11,7 +11,27 @@ import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.loadExtractor
 import org.jsoup.nodes.Element
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.newExtractorLink
+import java.math.BigInteger
 import java.net.URI
+import java.net.URLDecoder
+import java.security.AlgorithmParameters
+import java.security.KeyFactory
+import java.security.KeyPair
+import java.security.KeyPairGenerator
+import java.security.PublicKey
+import java.security.interfaces.ECPublicKey
+import java.security.spec.ECGenParameterSpec
+import java.security.spec.ECParameterSpec
+import java.security.spec.ECPoint
+import java.security.spec.ECPublicKeySpec
+import javax.crypto.Cipher
+import javax.crypto.KeyAgreement
+import javax.crypto.Mac
+import javax.crypto.spec.GCMParameterSpec
+import javax.crypto.spec.SecretKeySpec
 import java.util.ArrayList
 
 class Kuronime : MainAPI() {
@@ -143,85 +163,175 @@ class Kuronime : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        val document = app.get(data).document
+        // 1) Ambil halaman episode: cookie sesi + atribut <html> (prefix cookie & namespace kunci)
+        val page = app.get(data, referer = "$mainUrl/")
+        val cookies = page.cookies.toMutableMap()
+        val htmlTag = page.document.selectFirst("html")
+        val cookiePrefix = htmlTag?.attr("data-cookie-prefix").orEmpty().ifBlank { "app" }
+        val keyNs = htmlTag?.attr("data-key-namespace").orEmpty().ifBlank { "web-anime" }
+        val xsrfName = "$cookiePrefix-xsrf"
+        val slug = URI(data).path.trim('/')
 
-        val scriptData = document.select("script")
-            .firstOrNull { it.data().contains("xenHash") && it.data().contains("is_singular = true") }
-            ?.data() ?: throw ErrorLoadingException("No script found")
+        suspend fun xsrfToken(force: Boolean): String {
+            if (force || cookies[xsrfName] == null) {
+                val r = app.get(
+                    "$mainUrl/api/v1/csrf-token",
+                    headers = mapOf(
+                        "Accept" to "application/json",
+                        "X-Requested-With" to "XMLHttpRequest"
+                    ),
+                    referer = data,
+                    cookies = cookies
+                )
+                cookies.putAll(r.cookies)
+            }
+            val raw = cookies[xsrfName] ?: throw ErrorLoadingException("Token XSRF tidak ditemukan")
+            return URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")
+        }
 
-        val id = Regex("""var\s+_0x\w+\s*=\s*"([A-Za-z0-9+/=]+)"""")
-            .findAll(scriptData)
-            .lastOrNull()
-            ?.groupValues?.get(1)
-            ?: throw ErrorLoadingException("No id found")
+        // 2) Kunci ECDH sementara (P-256), kirim public key mentah sebagai "k"
+        val keyPair: KeyPair = KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
+        val clientPub = rawPublicKey(keyPair.public as ECPublicKey)
 
-        val servers = app.post(
-            "$animekuUrl/api/v9/sources",
-            json = mapOf("id" to id),
-            referer = "$mainUrl/",
+        suspend fun postStream(forceToken: Boolean) = app.post(
+            "$mainUrl/api/v1/episodes/$slug/stream",
             headers = mapOf(
-                "Origin" to "https://player.animeku.org",
-                "Referer" to "https://player.animeku.org/"
-            )
-        ).parsedSafe<Servers>()
+                "Accept" to "application/json",
+                "Origin" to mainUrl,
+                "X-Requested-With" to "XMLHttpRequest",
+                "X-XSRF-TOKEN" to xsrfToken(forceToken)
+            ),
+            referer = data,
+            cookies = cookies,
+            json = mapOf("k" to b64u(clientPub))
+        )
 
-        // Decrypt src — video utama M3U8 (HD)
-        val src = servers?.src
-        if (src != null) {
-            val decrypt = AesHelper.cryptoAESHandler(
-                base64Decode(src), KEY.toByteArray(), false, "AES/CBC/NoPadding"
-            )
-            val source = tryParseJson<Sources>(decrypt?.toJsonFormat())?.src?.replace("\\", "")
-            if (source != null) {
-                M3u8Helper.generateM3u8(
-                    name, source, "https://player.animeku.org/",
-                    headers = mapOf("Origin" to "https://player.animeku.org")
-                ).forEach(callback)
-            }
+        var res = postStream(false)
+        if (res.code == 419) res = postStream(true)
+        if (res.code !in 200..299) {
+            throw ErrorLoadingException("Stream gagal (HTTP ${res.code}): ${res.text.take(200)}")
         }
 
-        // Decrypt src_sd — M3U8 alternatif (480p SD)
-        // Strukturnya sama kayak src: {"token":"...","src":"https://...m3u8"}
-        val srcSd = servers?.src_sd
-        if (srcSd != null) {
-            val decrypt = AesHelper.cryptoAESHandler(
-                base64Decode(srcSd), KEY.toByteArray(), false, "AES/CBC/NoPadding"
-            )
-            val source = tryParseJson<Sources>(decrypt?.toJsonFormat())?.src?.replace("\\", "")
-            if (source != null) {
-                M3u8Helper.generateM3u8(
-                    name, source, "https://player.animeku.org/",
-                    headers = mapOf("Origin" to "https://player.animeku.org")
-                ).forEach(callback)
-            }
+        // 3) Dekripsi respons {v,k,n,c}: ECDH -> HKDF-SHA256 -> AES-GCM
+        val env = tryParseJson<StreamEnvelope>(res.text)
+        val plain: String = if (env?.k != null && env.n != null && env.c != null) {
+            decryptEnvelope(env, keyPair, clientPub, keyNs)
+                ?: throw ErrorLoadingException("Dekripsi stream gagal (label/kunci tidak cocok)")
+        } else {
+            res.text
         }
 
-        // Decrypt mirror — embed server alternatif (doodstream, mp4upload, dll)
-        // Strukturnya: {"embed":{"v360p":{"doodstream":"url","mp4upload":"url",...},...}}
-        val mirror = servers?.mirror
-        if (mirror != null) {
-            val decrypt = AesHelper.cryptoAESHandler(
-                base64Decode(mirror), KEY.toByteArray(), false, "AES/CBC/NoPadding"
-            )
-            val mirrors = tryParseJson<Mirrors>(decrypt?.toJsonFormat())
-            if (mirrors != null) {
-                for ((key, valueMap) in mirrors.embed) {
-                    for ((_, value) in valueMap) {
-                        if (value == null) continue // skip server yang null
-                        loadFixedExtractor(
-                            value,
-                            key.removePrefix("v"),
-                            "$mainUrl/",
-                            subtitleCallback,
-                            callback
-                        )
+        // 4) Ambil semua URL dari JSON hasil dekripsi
+        val clean = plain.replace("\\/", "/")
+        val urls = Regex("""https?://[^\s"'\\]+""").findAll(clean).map { it.value }.distinct().toList()
+        val blocked = Regex("""\.(jpg|jpeg|png|webp|gif|svg|css|js|ico|vtt|srt|ass)(\?|$)""", RegexOption.IGNORE_CASE)
+
+        var found = false
+        for (u in urls) {
+            if (u.contains(".m3u8", ignoreCase = true)) {
+                // Kirim playlist utama (master) apa adanya supaya audio terpisah ikut terbaca
+                callback(
+                    newExtractorLink(name, name, u, ExtractorLinkType.M3U8) {
+                        this.referer = "$mainUrl/"
+                        this.quality = Qualities.Unknown.value
+                        this.headers = mapOf("Referer" to "$mainUrl/")
                     }
-                }
+                )
+                found = true
+            } else if (!blocked.containsMatchIn(u) && !u.startsWith(mainUrl)) {
+                if (loadExtractor(u, "$mainUrl/", subtitleCallback, callback)) found = true
             }
         }
 
+        if (!found) {
+            throw ErrorLoadingException("Tidak ada link video. Isi: ${plain.take(300)}")
+        }
         return true
     }
+
+    // ---------- Crypto helper untuk endpoint stream (ECDH P-256 + HKDF + AES-GCM) ----------
+
+    private fun b64u(bytes: ByteArray): String =
+        android.util.Base64.encodeToString(
+            bytes,
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+        )
+
+    private fun b64uDecode(s: String): ByteArray =
+        android.util.Base64.decode(
+            s,
+            android.util.Base64.URL_SAFE or android.util.Base64.NO_WRAP or android.util.Base64.NO_PADDING
+        )
+
+    private fun fixed32(v: BigInteger): ByteArray {
+        val b = v.toByteArray()
+        val trimmed = if (b.size > 32) b.copyOfRange(b.size - 32, b.size) else b
+        return ByteArray(32 - trimmed.size) + trimmed
+    }
+
+    // Public key mentah 65 byte: 0x04 || X || Y
+    private fun rawPublicKey(pub: ECPublicKey): ByteArray =
+        byteArrayOf(4) + fixed32(pub.w.affineX) + fixed32(pub.w.affineY)
+
+    private fun publicKeyFromRaw(raw: ByteArray): PublicKey {
+        require(raw.size == 65 && raw[0] == 4.toByte()) { "Format public key tidak valid" }
+        val x = BigInteger(1, raw.copyOfRange(1, 33))
+        val y = BigInteger(1, raw.copyOfRange(33, 65))
+        val params = AlgorithmParameters.getInstance("EC").apply {
+            init(ECGenParameterSpec("secp256r1"))
+        }.getParameterSpec(ECParameterSpec::class.java)
+        return KeyFactory.getInstance("EC").generatePublic(ECPublicKeySpec(ECPoint(x, y), params))
+    }
+
+    // HKDF-SHA256 (32 byte output = 1 blok)
+    private fun hkdf32(ikm: ByteArray, salt: ByteArray, info: ByteArray): ByteArray {
+        val mac = Mac.getInstance("HmacSHA256")
+        mac.init(SecretKeySpec(salt, "HmacSHA256"))
+        val prk = mac.doFinal(ikm)
+        mac.init(SecretKeySpec(prk, "HmacSHA256"))
+        mac.update(info)
+        mac.update(byteArrayOf(1))
+        return mac.doFinal()
+    }
+
+    // Label pada info/AAD dicoba beberapa kandidat; AES-GCM otomatis menolak kalau label salah.
+    private fun decryptEnvelope(
+        env: StreamEnvelope,
+        keyPair: KeyPair,
+        clientPub: ByteArray,
+        keyNs: String
+    ): String? {
+        val serverPub = publicKeyFromRaw(b64uDecode(env.k!!))
+        val secret = KeyAgreement.getInstance("ECDH").run {
+            init(keyPair.private)
+            doPhase(serverPub, true)
+            generateSecret()
+        }
+        val iv = b64uDecode(env.n!!)
+        val ct = b64uDecode(env.c!!)
+        val labels = listOf("stream", "episode", "episode-stream", "episodes", "player", "play")
+        for (label in labels) {
+            try {
+                val key = hkdf32(secret, clientPub, "$keyNs-response-v1:$label".toByteArray())
+                val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                cipher.init(Cipher.DECRYPT_MODE, SecretKeySpec(key, "AES"), GCMParameterSpec(128, iv))
+                cipher.updateAAD("v1:$label".toByteArray())
+                return String(cipher.doFinal(ct), Charsets.UTF_8)
+            } catch (_: Exception) {
+                // label salah, coba berikutnya
+            }
+        }
+        return null
+    }
+
+    data class StreamEnvelope(
+        @JsonProperty("v") val v: Int? = null,
+        @JsonProperty("k") val k: String? = null,
+        @JsonProperty("n") val n: String? = null,
+        @JsonProperty("c") val c: String? = null,
+    )
 
     private fun String.toJsonFormat(): String {
         return if (this.startsWith("\"")) this.substringAfter("\"").substringBeforeLast("\"")
