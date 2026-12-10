@@ -66,20 +66,22 @@ class Kuronime : MainAPI() {
     }
 
     override val mainPage = mainPageOf(
-        "$mainUrl/ongoing-anime?page=" to "Ongoing",
-        "$mainUrl/popular-anime?page=" to "Popular Anime",
-        "$mainUrl/movies?page=" to "Movies",
-        "$mainUrl/genres/harem?page=" to "Genre: Harem",
-        "$mainUrl/genres/comedy?page=" to "Genre: Comedy",
-        "$mainUrl/genres/ecchi?page=" to "Genre: Ecchi",
-        "$mainUrl/genres/fantasy?page=" to "Genre: Fantasy",
-        "$mainUrl/genres/romance?page=" to "Genre: Romance",
-        "$mainUrl/genres/school?page=" to "Genre: School",
-        "$mainUrl/genres/slice-of-life?page=" to "Genre: Slice of Life",
+        "$mainUrl/ongoing-anime" to "Ongoing",
+        "$mainUrl/popular-anime" to "Popular Anime",
+        "$mainUrl/movies" to "Movies",
+        "$mainUrl/genres/action" to "Genre: Action",
+        "$mainUrl/genres/comedy" to "Genre: Comedy",
+        "$mainUrl/genres/drama" to "Genre: Drama",
+        "$mainUrl/genres/fantasy" to "Genre: Fantasy",
+        "$mainUrl/genres/romance" to "Genre: Romance",
+        "$mainUrl/genres/school" to "Genre: School",
+        "$mainUrl/genres/slice-of-life" to "Genre: Slice of Life",
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val req = app.get(request.data + page)
+        // Situs memakai paging berbasis path: /genres/school, /genres/school/page/2, dst.
+        val pageUrl = if (page <= 1) request.data else "${request.data}/page/$page"
+        val req = app.get(pageUrl)
         mainUrl = getBaseUrl(req.url)
         val document = req.document
         val home = document.select("article").mapNotNull { it.toSearchResult() }
