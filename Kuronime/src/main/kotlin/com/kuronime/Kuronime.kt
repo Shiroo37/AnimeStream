@@ -255,7 +255,13 @@ class Kuronime : MainAPI() {
                 )
                 val embedUrl = tryParseJson<MirrorPayload>(mp)?.url
                 val ok = if (!embedUrl.isNullOrBlank()) {
-                    loadMirror(embedUrl, m.name ?: host, subtitleCallback, callback)
+                    loadMirror(
+                        embedUrl,
+                        m.name ?: host,
+                        label.filter { it.isDigit() }.toIntOrNull() ?: Qualities.Unknown.value,
+                        subtitleCallback,
+                        callback
+                    )
                 } else {
                     emitUrls(mp, m.name ?: host, subtitleCallback, callback)
                 }
@@ -312,6 +318,7 @@ class Kuronime : MainAPI() {
     private suspend fun loadMirror(
         url: String,
         label: String,
+        quality: Int,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
@@ -325,32 +332,54 @@ class Kuronime : MainAPI() {
         }
         if (count > 0) return true
         return try {
-            fallbackHls(url, label, callback)
+            fallbackEmbed(url, label, quality, callback)
         } catch (_: Exception) {
             false
         }
     }
 
-    // Fallback umum untuk halaman embed bergaya VidHide/FileLions (JS ter-pack berisi link m3u8)
-    private suspend fun fallbackHls(
+    // Fallback untuk halaman embed yang tidak dikenali extractor bawaan:
+    // - <video src="...mp4"> (Mp4upload versi baru)
+    // - JS ter-pack berisi link m3u8 (gaya VidHide/FileLions)
+    private suspend fun fallbackEmbed(
         url: String,
         label: String,
+        quality: Int,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val origin = URI(url).let { "${it.scheme}://${it.host}" }
         val html = app.get(url, referer = "$mainUrl/").text
         val script = if (html.contains("eval(function(p,a,c,k,e,d)")) {
             try { getAndUnpack(html) } catch (_: Exception) { html }
         } else html
-        val origin = URI(url).let { "${it.scheme}://${it.host}" }
         val text = script.replace("\\/", "/")
 
-        val found = LinkedHashSet<String>()
-        Regex("""["']hls\d?["']\s*:\s*["']([^"']+)["']""").findAll(text).forEach { found.add(it.groupValues[1]) }
-        Regex("""file\s*:\s*["']([^"']+\.m3u8[^"']*)["']""").findAll(text).forEach { found.add(it.groupValues[1]) }
-        Regex("""https?://[^"'\s]+\.m3u8[^"'\s]*""").findAll(text).forEach { found.add(it.value) }
-
         var ok = false
-        for (raw in found) {
+
+        // Video MP4 langsung
+        val mp4s = LinkedHashSet<String>()
+        Regex("""<video[^>]*\ssrc=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .findAll(html).forEach { mp4s.add(it.groupValues[1]) }
+        Regex("""src\s*:\s*["'](https?://[^"']+\.mp4[^"']*)["']""")
+            .findAll(text).forEach { mp4s.add(it.groupValues[1]) }
+        for (link in mp4s) {
+            if (!link.startsWith("http")) continue
+            callback(
+                newExtractorLink(name, "$name $label", link, ExtractorLinkType.VIDEO) {
+                    this.referer = "$origin/"
+                    this.quality = quality
+                    this.headers = mapOf("Referer" to "$origin/")
+                }
+            )
+            ok = true
+        }
+
+        // Playlist HLS
+        val hls = LinkedHashSet<String>()
+        Regex("""["']hls\d?["']\s*:\s*["']([^"']+)["']""").findAll(text).forEach { hls.add(it.groupValues[1]) }
+        Regex("""file\s*:\s*["']([^"']+\.m3u8[^"']*)["']""").findAll(text).forEach { hls.add(it.groupValues[1]) }
+        Regex("""https?://[^"'\s]+\.m3u8[^"'\s]*""").findAll(text).forEach { hls.add(it.value) }
+        for (raw in hls) {
             val link = when {
                 raw.startsWith("http") -> raw
                 raw.startsWith("/") -> origin + raw
@@ -359,7 +388,7 @@ class Kuronime : MainAPI() {
             callback(
                 newExtractorLink(name, "$name $label", link, ExtractorLinkType.M3U8) {
                     this.referer = "$origin/"
-                    this.quality = Qualities.Unknown.value
+                    this.quality = quality
                     this.headers = mapOf("Referer" to "$origin/")
                 }
             )
