@@ -69,13 +69,13 @@ class Kuronime : MainAPI() {
         "$mainUrl/ongoing-anime" to "Ongoing",
         "$mainUrl/popular-anime" to "Popular Anime",
         "$mainUrl/movies" to "Movies",
-        "$mainUrl/genres/action" to "Genre: Action",
-        "$mainUrl/genres/comedy" to "Genre: Comedy",
-        "$mainUrl/genres/drama" to "Genre: Drama",
-        "$mainUrl/genres/fantasy" to "Genre: Fantasy",
-        "$mainUrl/genres/romance" to "Genre: Romance",
-        "$mainUrl/genres/school" to "Genre: School",
-        "$mainUrl/genres/slice-of-life" to "Genre: Slice of Life",
+        "$mainUrl/genres/harem" to "Harem",
+        "$mainUrl/genres/comedy" to "Comedy",
+        "$mainUrl/genres/ecchi" to "Ecchi",
+        "$mainUrl/genres/fantasy" to "Fantasy",
+        "$mainUrl/genres/romance" to "Romance",
+        "$mainUrl/genres/school" to "School",
+        "$mainUrl/genres/slice-of-life" to "Slice of Life",
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
