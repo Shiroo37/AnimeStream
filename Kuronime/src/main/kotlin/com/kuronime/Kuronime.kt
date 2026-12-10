@@ -12,6 +12,7 @@ import com.lagradost.cloudstream3.utils.M3u8Helper
 import com.lagradost.cloudstream3.utils.loadExtractor
 import org.jsoup.nodes.Element
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
+import com.lagradost.cloudstream3.utils.getAndUnpack
 import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.math.BigInteger
@@ -250,9 +251,15 @@ class Kuronime : MainAPI() {
                 val mp = sealedPost(
                     "$mainUrl/api/v1/episodes/$slug/mirror",
                     mapOf("kind" to "embed", "host" to host, "label" to label),
-                    listOf("mirror", "embed", "stream", "episode", "mirrors")
+                    listOf("mirror")
                 )
-                if (emitUrls(mp, m.name ?: host, subtitleCallback, callback)) found = true
+                val embedUrl = tryParseJson<MirrorPayload>(mp)?.url
+                val ok = if (!embedUrl.isNullOrBlank()) {
+                    loadMirror(embedUrl, m.name ?: host, subtitleCallback, callback)
+                } else {
+                    emitUrls(mp, m.name ?: host, subtitleCallback, callback)
+                }
+                if (ok) found = true
             } catch (_: Exception) {
                 // server ini gagal / diproteksi captcha, lanjut ke server berikutnya
             }
@@ -270,11 +277,28 @@ class Kuronime : MainAPI() {
                 val bp = if (env?.k != null && env.n != null && env.c != null) {
                     decryptEnvelope(
                         env, keyPair, clientPub, keyNs,
-                        listOf("blogger", "lokalan", "local", "rs", "stream", "mirror")
+                        listOf("blogger")
                     )
                 } else res.text
-                if (bp != null && emitUrls(bp, payload?.blogger?.label ?: "LOKALAN", subtitleCallback, callback)) {
-                    found = true
+                if (bp != null) {
+                    val lokalan = payload?.blogger?.label ?: "LOKALAN"
+                    var okB = false
+                    for (src in tryParseJson<BloggerPayload>(bp)?.sources.orEmpty()) {
+                        val link = src.link ?: continue
+                        val q = when (src.label?.uppercase()) {
+                            "HD" -> 720
+                            "SD" -> 360
+                            else -> Qualities.Unknown.value
+                        }
+                        callback(
+                            newExtractorLink(name, "$name $lokalan ${src.label.orEmpty()}".trim(), link, ExtractorLinkType.VIDEO) {
+                                this.quality = q
+                            }
+                        )
+                        okB = true
+                    }
+                    if (!okB && emitUrls(bp, lokalan, subtitleCallback, callback)) okB = true
+                    if (okB) found = true
                 }
             } catch (_: Exception) {
             }
@@ -282,6 +306,66 @@ class Kuronime : MainAPI() {
 
         if (!found) throw ErrorLoadingException("Tidak ada link video. Isi: ${plain.take(200)}")
         return true
+    }
+
+    // Embed mirror: coba extractor bawaan Cloudstream; kalau tidak menghasilkan link, coba fallback HLS
+    private suspend fun loadMirror(
+        url: String,
+        label: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        var count = 0
+        try {
+            loadExtractor(url, "$mainUrl/", subtitleCallback) { link ->
+                count++
+                callback(link)
+            }
+        } catch (_: Exception) {
+        }
+        if (count > 0) return true
+        return try {
+            fallbackHls(url, label, callback)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    // Fallback umum untuk halaman embed bergaya VidHide/FileLions (JS ter-pack berisi link m3u8)
+    private suspend fun fallbackHls(
+        url: String,
+        label: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val html = app.get(url, referer = "$mainUrl/").text
+        val script = if (html.contains("eval(function(p,a,c,k,e,d)")) {
+            try { getAndUnpack(html) } catch (_: Exception) { html }
+        } else html
+        val origin = URI(url).let { "${it.scheme}://${it.host}" }
+        val text = script.replace("\\/", "/")
+
+        val found = LinkedHashSet<String>()
+        Regex("""["']hls\d?["']\s*:\s*["']([^"']+)["']""").findAll(text).forEach { found.add(it.groupValues[1]) }
+        Regex("""file\s*:\s*["']([^"']+\.m3u8[^"']*)["']""").findAll(text).forEach { found.add(it.groupValues[1]) }
+        Regex("""https?://[^"'\s]+\.m3u8[^"'\s]*""").findAll(text).forEach { found.add(it.value) }
+
+        var ok = false
+        for (raw in found) {
+            val link = when {
+                raw.startsWith("http") -> raw
+                raw.startsWith("/") -> origin + raw
+                else -> continue
+            }
+            callback(
+                newExtractorLink(name, "$name $label", link, ExtractorLinkType.M3U8) {
+                    this.referer = "$origin/"
+                    this.quality = Qualities.Unknown.value
+                    this.headers = mapOf("Referer" to "$origin/")
+                }
+            )
+            ok = true
+        }
+        return ok
     }
 
     // Ambil semua URL dari JSON hasil dekripsi lalu kirim ke player / extractor
@@ -307,7 +391,7 @@ class Kuronime : MainAPI() {
                     )
                     ok = true
                 }
-                u.contains(".mp4", ignoreCase = true) || u.contains("videoplayback", ignoreCase = true) -> {
+                Regex("""\.mp4(\?|$)""", RegexOption.IGNORE_CASE).containsMatchIn(u) || u.contains("videoplayback", ignoreCase = true) -> {
                     callback(
                         newExtractorLink(name, "$name $label", u, ExtractorLinkType.VIDEO) {
                             this.referer = "$mainUrl/"
@@ -403,6 +487,19 @@ class Kuronime : MainAPI() {
         }
         return null
     }
+
+    data class MirrorPayload(
+        @JsonProperty("url") val url: String? = null,
+    )
+
+    data class BloggerSource(
+        @JsonProperty("label") val label: String? = null,
+        @JsonProperty("link") val link: String? = null,
+    )
+
+    data class BloggerPayload(
+        @JsonProperty("sources") val sources: List<BloggerSource>? = null,
+    )
 
     data class StreamPayload(
         @JsonProperty("url") val url: String? = null,
