@@ -163,7 +163,7 @@ class Kuronime : MainAPI() {
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
-        // 1) Ambil halaman episode: cookie sesi + atribut <html> (prefix cookie & namespace kunci)
+        // 1) Halaman episode: cookie sesi + atribut <html> (prefix cookie & namespace kunci)
         val page = app.get(data, referer = "$mainUrl/")
         val cookies = page.cookies.toMutableMap()
         val htmlTag = page.document.selectFirst("html")
@@ -189,69 +189,147 @@ class Kuronime : MainAPI() {
             return URLDecoder.decode(raw.replace("+", "%2B"), "UTF-8")
         }
 
-        // 2) Kunci ECDH sementara (P-256), kirim public key mentah sebagai "k"
-        val keyPair: KeyPair = KeyPairGenerator.getInstance("EC").apply {
-            initialize(ECGenParameterSpec("secp256r1"))
-        }.generateKeyPair()
-        val clientPub = rawPublicKey(keyPair.public as ECPublicKey)
+        // POST ber-enkripsi: kirim public key ECDH sementara sebagai "k", dekripsi balasan {v,k,n,c}
+        suspend fun sealedPost(url: String, extra: Map<String, String>, labels: List<String>): String {
+            val keyPair = newKeyPair()
+            val clientPub = rawPublicKey(keyPair.public as ECPublicKey)
+            val body = extra + ("k" to b64u(clientPub))
 
-        suspend fun postStream(forceToken: Boolean) = app.post(
+            suspend fun send(forceToken: Boolean) = app.post(
+                url,
+                headers = mapOf(
+                    "Accept" to "application/json",
+                    "Origin" to mainUrl,
+                    "X-Requested-With" to "XMLHttpRequest",
+                    "X-XSRF-TOKEN" to xsrfToken(forceToken)
+                ),
+                referer = data,
+                cookies = cookies,
+                json = body
+            )
+
+            var res = send(false)
+            if (res.code == 419) res = send(true)
+            if (res.code !in 200..299) {
+                throw ErrorLoadingException("HTTP ${res.code}: ${res.text.take(120)}")
+            }
+            val env = tryParseJson<StreamEnvelope>(res.text)
+            return if (env?.k != null && env.n != null && env.c != null) {
+                decryptEnvelope(env, keyPair, clientPub, keyNs, labels)
+                    ?: throw ErrorLoadingException("Dekripsi gagal (label tidak cocok)")
+            } else res.text
+        }
+
+        // 2) Endpoint stream -> VIP Player + daftar mirror + endpoint LOKALAN
+        val plain = sealedPost(
             "$mainUrl/api/v1/episodes/$slug/stream",
-            headers = mapOf(
-                "Accept" to "application/json",
-                "Origin" to mainUrl,
-                "X-Requested-With" to "XMLHttpRequest",
-                "X-XSRF-TOKEN" to xsrfToken(forceToken)
-            ),
-            referer = data,
-            cookies = cookies,
-            json = mapOf("k" to b64u(clientPub))
+            emptyMap(),
+            listOf("stream")
         )
-
-        var res = postStream(false)
-        if (res.code == 419) res = postStream(true)
-        if (res.code !in 200..299) {
-            throw ErrorLoadingException("Stream gagal (HTTP ${res.code}): ${res.text.take(200)}")
-        }
-
-        // 3) Dekripsi respons {v,k,n,c}: ECDH -> HKDF-SHA256 -> AES-GCM
-        val env = tryParseJson<StreamEnvelope>(res.text)
-        val plain: String = if (env?.k != null && env.n != null && env.c != null) {
-            decryptEnvelope(env, keyPair, clientPub, keyNs)
-                ?: throw ErrorLoadingException("Dekripsi stream gagal (label/kunci tidak cocok)")
-        } else {
-            res.text
-        }
-
-        // 4) Ambil semua URL dari JSON hasil dekripsi
-        val clean = plain.replace("\\/", "/")
-        val urls = Regex("""https?://[^\s"'\\]+""").findAll(clean).map { it.value }.distinct().toList()
-        val blocked = Regex("""\.(jpg|jpeg|png|webp|gif|svg|css|js|ico|vtt|srt|ass)(\?|$)""", RegexOption.IGNORE_CASE)
-
+        val payload = tryParseJson<StreamPayload>(plain)
         var found = false
-        for (u in urls) {
-            if (u.contains(".m3u8", ignoreCase = true)) {
-                // Kirim playlist utama (master) apa adanya supaya audio terpisah ikut terbaca
-                callback(
-                    newExtractorLink(name, name, u, ExtractorLinkType.M3U8) {
-                        this.referer = "$mainUrl/"
-                        this.quality = Qualities.Unknown.value
-                        this.headers = mapOf("Referer" to "$mainUrl/")
-                    }
+
+        val vipUrl = payload?.url
+        if (!vipUrl.isNullOrBlank()) {
+            // Master playlist dikirim utuh supaya audio terpisah ikut terbaca
+            callback(
+                newExtractorLink(name, "$name VIP", vipUrl, ExtractorLinkType.M3U8) {
+                    this.referer = "$mainUrl/"
+                    this.quality = Qualities.Unknown.value
+                    this.headers = mapOf("Referer" to "$mainUrl/")
+                }
+            )
+            found = true
+        }
+
+        // 3) Mirror (DoodStream, FileLions, Mp4upload, Pixeldrain): ambil kualitas tertinggi per host
+        for (m in payload?.mirrors.orEmpty()) {
+            val host = m.host ?: continue
+            val label = m.sources?.firstOrNull()?.label ?: continue
+            try {
+                val mp = sealedPost(
+                    "$mainUrl/api/v1/episodes/$slug/mirror",
+                    mapOf("kind" to "embed", "host" to host, "label" to label),
+                    listOf("mirror", "embed", "stream", "episode", "mirrors")
                 )
-                found = true
-            } else if (!blocked.containsMatchIn(u) && !u.startsWith(mainUrl)) {
-                if (loadExtractor(u, "$mainUrl/", subtitleCallback, callback)) found = true
+                if (emitUrls(mp, m.name ?: host, subtitleCallback, callback)) found = true
+            } catch (_: Exception) {
+                // server ini gagal / diproteksi captcha, lanjut ke server berikutnya
             }
         }
 
-        if (!found) {
-            throw ErrorLoadingException("Tidak ada link video. Isi: ${plain.take(300)}")
+        // 4) LOKALAN (blogger)
+        val endpoint = payload?.blogger?.endpoint
+        if (!endpoint.isNullOrBlank()) {
+            try {
+                val keyPair = newKeyPair()
+                val clientPub = rawPublicKey(keyPair.public as ECPublicKey)
+                val sep = if (endpoint.contains("?")) "&" else "?"
+                val res = app.get("$endpoint${sep}k=${b64u(clientPub)}", referer = "$mainUrl/")
+                val env = tryParseJson<StreamEnvelope>(res.text)
+                val bp = if (env?.k != null && env.n != null && env.c != null) {
+                    decryptEnvelope(
+                        env, keyPair, clientPub, keyNs,
+                        listOf("blogger", "lokalan", "local", "rs", "stream", "mirror")
+                    )
+                } else res.text
+                if (bp != null && emitUrls(bp, payload?.blogger?.label ?: "LOKALAN", subtitleCallback, callback)) {
+                    found = true
+                }
+            } catch (_: Exception) {
+            }
         }
+
+        if (!found) throw ErrorLoadingException("Tidak ada link video. Isi: ${plain.take(200)}")
         return true
     }
 
+    // Ambil semua URL dari JSON hasil dekripsi lalu kirim ke player / extractor
+    private suspend fun emitUrls(
+        plain: String,
+        label: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val clean = plain.replace("\\/", "/")
+        val urls = Regex("""https?://[^\s"'\\]+""").findAll(clean).map { it.value }.distinct().toList()
+        val blocked = Regex("""\.(jpg|jpeg|png|webp|gif|svg|css|js|ico|vtt|srt|ass|json)(\?|$)""", RegexOption.IGNORE_CASE)
+        var ok = false
+        for (u in urls) {
+            when {
+                u.contains(".m3u8", ignoreCase = true) -> {
+                    callback(
+                        newExtractorLink(name, "$name $label", u, ExtractorLinkType.M3U8) {
+                            this.referer = "$mainUrl/"
+                            this.quality = Qualities.Unknown.value
+                            this.headers = mapOf("Referer" to "$mainUrl/")
+                        }
+                    )
+                    ok = true
+                }
+                u.contains(".mp4", ignoreCase = true) || u.contains("videoplayback", ignoreCase = true) -> {
+                    callback(
+                        newExtractorLink(name, "$name $label", u, ExtractorLinkType.VIDEO) {
+                            this.referer = "$mainUrl/"
+                            this.quality = Qualities.Unknown.value
+                        }
+                    )
+                    ok = true
+                }
+                !blocked.containsMatchIn(u) && !u.startsWith(mainUrl) -> {
+                    if (loadExtractor(u, "$mainUrl/", subtitleCallback, callback)) ok = true
+                }
+            }
+        }
+        return ok
+    }
+
     // ---------- Crypto helper untuk endpoint stream (ECDH P-256 + HKDF + AES-GCM) ----------
+
+    private fun newKeyPair(): KeyPair =
+        KeyPairGenerator.getInstance("EC").apply {
+            initialize(ECGenParameterSpec("secp256r1"))
+        }.generateKeyPair()
 
     private fun b64u(bytes: ByteArray): String =
         android.util.Base64.encodeToString(
@@ -301,7 +379,8 @@ class Kuronime : MainAPI() {
         env: StreamEnvelope,
         keyPair: KeyPair,
         clientPub: ByteArray,
-        keyNs: String
+        keyNs: String,
+        labels: List<String>
     ): String? {
         val serverPub = publicKeyFromRaw(b64uDecode(env.k!!))
         val secret = KeyAgreement.getInstance("ECDH").run {
@@ -311,7 +390,6 @@ class Kuronime : MainAPI() {
         }
         val iv = b64uDecode(env.n!!)
         val ct = b64uDecode(env.c!!)
-        val labels = listOf("stream", "episode", "episode-stream", "episodes", "player", "play")
         for (label in labels) {
             try {
                 val key = hkdf32(secret, clientPub, "$keyNs-response-v1:$label".toByteArray())
@@ -325,6 +403,27 @@ class Kuronime : MainAPI() {
         }
         return null
     }
+
+    data class StreamPayload(
+        @JsonProperty("url") val url: String? = null,
+        @JsonProperty("mirrors") val mirrors: List<MirrorInfo>? = null,
+        @JsonProperty("blogger") val blogger: BloggerInfo? = null,
+    )
+
+    data class MirrorInfo(
+        @JsonProperty("host") val host: String? = null,
+        @JsonProperty("name") val name: String? = null,
+        @JsonProperty("sources") val sources: List<MirrorSource>? = null,
+    )
+
+    data class MirrorSource(
+        @JsonProperty("label") val label: String? = null,
+    )
+
+    data class BloggerInfo(
+        @JsonProperty("label") val label: String? = null,
+        @JsonProperty("endpoint") val endpoint: String? = null,
+    )
 
     data class StreamEnvelope(
         @JsonProperty("v") val v: Int? = null,
