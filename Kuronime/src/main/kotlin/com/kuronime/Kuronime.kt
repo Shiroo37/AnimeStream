@@ -69,6 +69,13 @@ class Kuronime : MainAPI() {
         "$mainUrl/ongoing-anime?page=" to "Ongoing",
         "$mainUrl/popular-anime?page=" to "Popular Anime",
         "$mainUrl/movies?page=" to "Movies",
+        "$mainUrl/genres/harem?page=" to "Genre: Harem",
+        "$mainUrl/genres/comedy?page=" to "Genre: Comedy",
+        "$mainUrl/genres/ecchi?page=" to "Genre: Ecchi",
+        "$mainUrl/genres/fantasy?page=" to "Genre: Fantasy",
+        "$mainUrl/genres/romance?page=" to "Genre: Romance",
+        "$mainUrl/genres/school?page=" to "Genre: School",
+        "$mainUrl/genres/slice-of-life?page=" to "Genre: Slice of Life",
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
@@ -243,31 +250,35 @@ class Kuronime : MainAPI() {
             found = true
         }
 
-        // 3) Mirror (DoodStream, FileLions, Mp4upload, Pixeldrain): ambil kualitas tertinggi per host
+        // 3) Mirror (DoodStream, Mp4upload, Pixeldrain): 2 kualitas teratas yang tersedia per host
         for (m in payload?.mirrors.orEmpty()) {
             val host = m.host ?: continue
-            val label = m.sources?.firstOrNull()?.label ?: continue
-            try {
-                val mp = sealedPost(
-                    "$mainUrl/api/v1/episodes/$slug/mirror",
-                    mapOf("kind" to "embed", "host" to host, "label" to label),
-                    listOf("mirror")
-                )
-                val embedUrl = tryParseJson<MirrorPayload>(mp)?.url
-                val ok = if (!embedUrl.isNullOrBlank()) {
-                    loadMirror(
-                        embedUrl,
-                        m.name ?: host,
-                        label.filter { it.isDigit() }.toIntOrNull() ?: Qualities.Unknown.value,
-                        subtitleCallback,
-                        callback
+            if (host == "filelions") continue // di web aslinya pun tidak ngeload
+            for (src in m.sources.orEmpty().take(2)) {
+                val label = src.label ?: continue
+                val display = "${m.name ?: host} $label"
+                try {
+                    val mp = sealedPost(
+                        "$mainUrl/api/v1/episodes/$slug/mirror",
+                        mapOf("kind" to "embed", "host" to host, "label" to label),
+                        listOf("mirror")
                     )
-                } else {
-                    emitUrls(mp, m.name ?: host, subtitleCallback, callback)
+                    val embedUrl = tryParseJson<MirrorPayload>(mp)?.url
+                    val ok = if (!embedUrl.isNullOrBlank()) {
+                        loadMirror(
+                            embedUrl,
+                            display,
+                            label.filter { it.isDigit() }.toIntOrNull() ?: Qualities.Unknown.value,
+                            subtitleCallback,
+                            callback
+                        )
+                    } else {
+                        emitUrls(mp, display, subtitleCallback, callback)
+                    }
+                    if (ok) found = true
+                } catch (_: Exception) {
+                    // server/kualitas ini gagal atau diproteksi captcha, lanjut
                 }
-                if (ok) found = true
-            } catch (_: Exception) {
-                // server ini gagal / diproteksi captcha, lanjut ke server berikutnya
             }
         }
 
