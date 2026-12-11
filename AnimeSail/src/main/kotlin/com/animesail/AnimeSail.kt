@@ -25,17 +25,11 @@ class AnimeSail : MainAPI() {
     override val supportedTypes = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
 
     private val genres = listOf(
-        "Action", "Adult Cast", "Adventure", "Award Winning", "Comedy", "Demons", "Detective",
-        "Drama", "Ecchi", "Fantasy", "Game", "Harem", "Historical", "Horror", "Isekai", "Kids",
-        "Magic", "Martial Arts", "Mecha", "Military", "Music", "Mystery", "Mythology", "Parody",
-        "Police", "Psychological", "Reincarnation", "School", "Sci-Fi", "Seinen", "Shoujo",
-        "Shounen", "Slice of Life", "Space", "Sports", "Super Power", "Supernatural"
+        "Romance", "Ecchi", "Harem", "School", "Slice of Life", "Isekai"
     )
 
     override val mainPage = mainPageOf(
         "" to "Episode Terbaru",
-        "movie-terbaru" to "Movie Terbaru",
-        "rilisan-donghua-terbaru" to "Donghua",
         *genres.map { "genres/${it.lowercase().replace(" ", "-")}" to it }.toTypedArray()
     )
 
@@ -152,11 +146,7 @@ class AnimeSail : MainAPI() {
         val options = getDoc(data).select("select.mirror option[data-em]")
         if (options.isEmpty()) throw ErrorLoadingException("Daftar server tidak ditemukan")
 
-        var found = false
-        val send: (ExtractorLink) -> Unit = {
-            found = true
-            callback(it)
-        }
+        val links = java.util.Collections.synchronizedList(mutableListOf<ExtractorLink>())
 
         options.toList().amap { option ->
             try {
@@ -165,12 +155,18 @@ class AnimeSail : MainAPI() {
                 val label = option.text().trim()
                 val quality = Regex("""(\d{3,4})p""").find(label)
                     ?.groupValues?.get(1)?.toIntOrNull() ?: Qualities.Unknown.value
-                handleServer(fixUrl(iframe), label, quality, data, subtitleCallback, send)
+                handleServer(fixUrl(iframe), label, quality, data) { links.add(it) }
             } catch (_: Exception) {
                 // server ini gagal, lanjut ke yang lain
             }
         }
-        return found
+
+        // Tampilkan 2 kualitas teratas saja: 1080+720, 720+480, atau 480+360
+        val known = links.filter { it.quality > 0 }
+        val keep = known.map { it.quality }.distinct().sortedDescending().take(2).toSet()
+        val result = if (keep.isEmpty()) links.toList() else known.filter { it.quality in keep }
+        result.forEach(callback)
+        return result.isNotEmpty()
     }
 
     private fun query(url: String, key: String): String? =
@@ -194,53 +190,26 @@ class AnimeSail : MainAPI() {
         )
     }
 
+    // Hanya server yang terbukti jalan: mixdrop, mp4upload, yourupload, pixeldrain
     private suspend fun handleServer(
         url: String,
         label: String,
         quality: Int,
         episodeUrl: String,
-        subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
         when {
-            // Tidak bisa diputar di luar browser (terenkripsi / pakai captcha)
-            listOf("abyssplayer", "/player/mega/", "vikingfile", "buzzheavier")
-                .any { url.contains(it) } -> return
-
-            // pixeldrain & dropbox: link asli ada di parameter url=
             url.contains("/utils/player/popup/") -> {
                 val target = URLDecoder.decode(query(url, "url") ?: return, "UTF-8")
+                if (!target.contains("pixeldrain.com")) return
                 val id = target.substringBefore("?").trimEnd('/').substringAfterLast("/")
-                when {
-                    target.contains("pixeldrain.com/u/") ->
-                        direct("https://pixeldrain.com/api/file/$id", label, quality, "", callback)
-                    target.contains("pixeldrain.com/d/") ->
-                        direct("https://pixeldrain.com/api/filesystem/$id", label, quality, "", callback)
-                    target.contains("dropbox.com") ->
-                        direct(target.replace("dl=0", "dl=1"), label, quality, "", callback)
-                }
+                val api = if (target.contains("pixeldrain.com/d/")) "filesystem" else "file"
+                direct("https://pixeldrain.com/api/$api/$id", label, quality, "", callback)
             }
 
-            // framezilla: alamat embed asli ada di bsrc= (base64)
-            url.contains("/framezilla/") -> {
-                val bsrc = URLDecoder.decode(query(url, "bsrc") ?: return, "UTF-8")
-                val target = base64Decode(bsrc)
-                val fixed = if (target.startsWith("//")) "https:$target" else target
-                if (fixed.contains("/player/mega/")) return
-                loadExtractor(fixed, "$mainUrl/", subtitleCallback, callback)
-            }
-
-            url.contains("my3cloud.com") -> {
-                if (!loadExtractor(url, "$mainUrl/", subtitleCallback, callback)) {
-                    val id = url.substringAfterLast("/")
-                    loadExtractor("https://dood.li/e/$id", "$mainUrl/", subtitleCallback, callback)
-                }
-            }
-
-            // yourupload, mp4upload, mixdrop, lokal, kamado
-            else -> if (!scrapeEmbed(url, label, quality, episodeUrl, callback)) {
-                loadExtractor(url, "$mainUrl/", subtitleCallback, callback)
-            }
+            url.contains("miiiixdrop") || url.contains("mixdrop") ||
+                url.contains("mp4upload.com") || url.contains("yourupload.com") ->
+                scrapeEmbed(url, label, quality, episodeUrl, callback)
         }
     }
 
