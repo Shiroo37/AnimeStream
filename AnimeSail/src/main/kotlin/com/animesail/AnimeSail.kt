@@ -219,7 +219,7 @@ class AnimeSail : MainAPI() {
                 }
             }
 
-            url.contains("mixdrop") || url.contains("mp4upload.com") ||
+            url.contains("xdrop") || url.contains("mp4upload.com") ||
                 url.contains("yourupload.com") ->
                 scrapeEmbed(url, label, quality, episodeUrl, subtitleCallback, callback)
         }
@@ -253,12 +253,24 @@ class AnimeSail : MainAPI() {
 
         for (c in candidates) {
             try {
+                val page = app.get(c, referer = playerUrl, headers = mapOf("Range" to "bytes=0-65535"))
+                val type = page.headers["Content-Type"].orEmpty()
                 // Kalau langsung berupa file video, pakai URL-nya apa adanya
-                val probe = app.get(c, referer = playerUrl, headers = mapOf("Range" to "bytes=0-1"))
-                val type = probe.headers["Content-Type"].orEmpty()
                 if (type.startsWith("video") || type.contains("octet-stream")) {
                     direct(c, label, quality, "$origin/", callback)
                     return true
+                }
+                // Halaman JW Player: daftar sumber ada di JSON.parse(atob("..."))
+                val b64 = Regex("""atob\(\s*["']([A-Za-z0-9+/=]+)["']\s*\)""").find(page.text)
+                    ?.groupValues?.get(1)
+                if (b64 != null) {
+                    val file = Regex(""""file"\s*:\s*"([^"]+)"""")
+                        .find(base64Decode(b64))?.groupValues?.get(1)?.replace("\\/", "/")
+                    if (!file.isNullOrBlank()) {
+                        val full = if (file.startsWith("http")) file else "$origin$file"
+                        direct(full, label, quality, "$origin/", callback)
+                        return true
+                    }
                 }
                 if (scrapeEmbed(c, label, quality, playerUrl, subtitleCallback, callback)) return true
             } catch (_: Exception) {
