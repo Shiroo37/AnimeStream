@@ -3,305 +3,278 @@ package com.animesail
 import com.lagradost.cloudstream3.*
 import com.lagradost.cloudstream3.LoadResponse.Companion.addAniListId
 import com.lagradost.cloudstream3.LoadResponse.Companion.addMalId
-import com.lagradost.cloudstream3.mvvm.safeApiCall
 import com.lagradost.cloudstream3.utils.ExtractorLink
+import com.lagradost.cloudstream3.utils.ExtractorLinkType
 import com.lagradost.cloudstream3.utils.Qualities
+import com.lagradost.cloudstream3.utils.getAndUnpack
 import com.lagradost.cloudstream3.utils.loadExtractor
 import com.lagradost.cloudstream3.utils.newExtractorLink
-import com.lagradost.nicehttp.NiceResponse
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import org.jsoup.Jsoup
+import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
-import com.lagradost.cloudstream3.SubtitleFile
-import com.lagradost.cloudstream3.app
-import kotlin.text.Regex
+import java.net.URI
+import java.net.URLDecoder
 
 class AnimeSail : MainAPI() {
-    override var mainUrl = "http://154.26.137.28"
+    override var mainUrl = "https://anisail.com"
     override var name = "AnimeSail"
     override val hasMainPage = true
+    override val hasQuickSearch = true
     override var lang = "id"
     override val hasDownloadSupport = true
-
     override val supportedTypes = setOf(TvType.Anime, TvType.AnimeMovie, TvType.OVA)
 
-    companion object {
-        fun getType(t: String): TvType {
-            return if (t.contains("OVA", true) || t.contains("Special")) TvType.OVA
-            else if (t.contains("Movie", true)) TvType.AnimeMovie else TvType.Anime
-        }
+    private val genres = listOf(
+        "Action", "Adult Cast", "Adventure", "Award Winning", "Comedy", "Demons", "Detective",
+        "Drama", "Ecchi", "Fantasy", "Game", "Harem", "Historical", "Horror", "Isekai", "Kids",
+        "Magic", "Martial Arts", "Mecha", "Military", "Music", "Mystery", "Mythology", "Parody",
+        "Police", "Psychological", "Reincarnation", "School", "Sci-Fi", "Seinen", "Shoujo",
+        "Shounen", "Slice of Life", "Space", "Sports", "Super Power", "Supernatural"
+    )
 
-        fun getStatus(t: String): ShowStatus {
-            return when (t) {
-                "Completed" -> ShowStatus.Completed
-                "Ongoing" -> ShowStatus.Ongoing
-                else -> ShowStatus.Completed
-            }
-        }
+    override val mainPage = mainPageOf(
+        "" to "Episode Terbaru",
+        "movie-terbaru" to "Movie Terbaru",
+        "rilisan-donghua-terbaru" to "Donghua",
+        *genres.map { "genres/${it.lowercase().replace(" ", "-")}" to it }.toTypedArray()
+    )
+
+    private suspend fun getDoc(url: String): Document {
+        val res = app.get(url, cookies = mapOf("_as_ipin_ct" to "ID"), referer = "$mainUrl/")
+        // Ikuti kalau situs pindah domain (khusus halaman situs utama)
+        val uri = URI(res.url)
+        if (uri.host?.contains("sail") == true) mainUrl = "${uri.scheme}://${uri.host}"
+        return res.document
     }
-
-        private suspend fun fetchPage(url: String, ref: String? = null): NiceResponse {
-            return app.get(
-                url,
-                headers = mapOf(
-                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
-                ),
-                cookies = mapOf("_as_ipin_ct" to "ID"),
-                referer = ref
-            )
-        }
-
-    override val mainPage =
-        mainPageOf(
-            "$mainUrl/page/" to "Episode Terbaru",
-            "$mainUrl/movie-terbaru/page/" to "Movie Terbaru",
-            "$mainUrl/genres/donghua/page/" to "Donghua",
-            "$mainUrl/genres/action/page/" to "Action",
-            "$mainUrl/genres/adult-cast/page/" to "Adult Cast",
-            "$mainUrl/genres/adventure/page/" to "Adventure",
-            "$mainUrl/genres/award-winning/page/" to "Award Winning",
-            "$mainUrl/genres/comedy/page/" to "Comedy",
-            "$mainUrl/genres/demons/page/" to "Demons",
-            "$mainUrl/genres/donghua/page/" to "Donghua",
-            "$mainUrl/genres/drama/page/" to "Drama",
-            "$mainUrl/genres/ecchi/page/" to "Ecchi",
-            "$mainUrl/genres/fantasy/page/" to "Fantasy",
-            "$mainUrl/genres/game/page/" to "Game",
-            "$mainUrl/genres/harem/page/" to "Harem",
-            "$mainUrl/genres/historical/page/" to "Historical",
-            "$mainUrl/genres/horror/page/" to "Horror",
-            "$mainUrl/genres/isekai/page/" to "Isekai",
-            "$mainUrl/genres/kids/page/" to "Kids",
-            "$mainUrl/genres/magic/page/" to "Magic",
-            "$mainUrl/genres/martial-arts/page/" to "Martial Arts",
-            "$mainUrl/genres/mecha/page/" to "Mecha",
-            "$mainUrl/genres/military/page/" to "Military",
-            "$mainUrl/genres/music/page/" to "Music",
-            "$mainUrl/genres/mystery/page/" to "Mystery",
-            "$mainUrl/genres/mythology/page/" to "Mythology",
-            "$mainUrl/genres/parody/page/" to "Parody",
-            "$mainUrl/genres/psychological/page/" to "Psychological",
-            "$mainUrl/genres/reincarnation/page/" to "Reincarnation",
-            "$mainUrl/genres/school/page/" to "School",
-            "$mainUrl/genres/sci-fi/page/" to "Sci-Fi",
-            "$mainUrl/genres/seinen/page/" to "Seinen",
-            "$mainUrl/genres/shoujo/page/" to "Shoujo",
-            "$mainUrl/genres/shounen/page/" to "Shounen",
-            "$mainUrl/genres/slice-of-life/page/" to "Slice of Life",
-            "$mainUrl/genres/space/page/" to "Space",
-            "$mainUrl/genres/sports/page/" to "Sports",
-            "$mainUrl/genres/super-power/page/" to "Super Power",
-            "$mainUrl/genres/supernatural/page/" to "Supernatural",
-        )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
-        val document = fetchPage(request.data + page).document
-        val home = document.select("article").map { it.toSearchResult() }
-        return newHomePageResponse(request.name, home)
+        val base = if (request.data.isEmpty()) mainUrl else "$mainUrl/${request.data}"
+        val url = if (page <= 1) "$base/" else "$base/page/$page/"
+        val items = getDoc(url).select("div.listupd article")
+            .mapNotNull { it.toSearchResult() }
+            .distinctBy { it.url }
+        return newHomePageResponse(request.name, items, hasNext = items.isNotEmpty())
     }
 
-    private fun getProperAnimeLink(uri: String): String {
-        return if (uri.contains("/anime/")) {
-            uri
-        } else {
-            var title = uri.substringAfter("$mainUrl/")
-            title =
-                when {
-                    (title.contains("-episode")) && !(title.contains("-movie")) ->
-                        title.substringBefore("-episode")
-
-                    (title.contains("-movie")) -> title.substringBefore("-movie")
-                    else -> title
-                }
-
-            "$mainUrl/anime/$title"
+    private fun Element.toSearchResult(): AnimeSearchResponse? {
+        val a = selectFirst("a[href]") ?: return null
+        val rawTitle = selectFirst(".tt h2")?.text() ?: a.attr("title")
+        if (rawTitle.isBlank()) return null
+        val title = rawTitle
+            .replace("Subtitle Indonesia", "")
+            .replace(Regex("""\s+Episode\s+\d+.*$"""), "")
+            .trim()
+        val episode = Regex("""Episode\s+(\d+)""").find(rawTitle)?.groupValues?.get(1)?.toIntOrNull()
+        val info = selectFirst(".tt span")?.text().orEmpty()
+        return newAnimeSearchResponse(title, fixUrl(a.attr("href")), getType(info)) {
+            posterUrl = fixUrlNull(selectFirst("div.limit img")?.attr("src"))
+            addSub(episode)
         }
     }
 
-    private fun Element.toSearchResult(): AnimeSearchResponse {
-        val href = getProperAnimeLink(fixUrlNull(this.selectFirst("a")?.attr("href")).toString())
-        val title = this.select(".tt > h2").text().trim()
-        val posterUrl = fixUrl(this.selectFirst("div.limit img")?.attr("src") ?: "")
-        val epNum =
-            this.selectFirst(".tt > h2")?.text()?.let {
-                Regex("Episode\\s?(\\d+)").find(it)?.groupValues?.getOrNull(1)?.toIntOrNull()
-            }
-        return newAnimeSearchResponse(title, href, TvType.Anime) {
-            this.posterUrl = posterUrl
-            addSub(epNum)
-        }
+    override suspend fun quickSearch(query: String): List<SearchResponse>? = search(query)
+
+    override suspend fun search(query: String): List<SearchResponse>? {
+        val res = app.get(
+            "$mainUrl/",
+            params = mapOf("s" to query),
+            cookies = mapOf("_as_ipin_ct" to "ID")
+        )
+        return res.document.select("div.listupd article").mapNotNull { it.toSearchResult() }
     }
 
-    override suspend fun search(query: String): List<SearchResponse> {
-        val link = "$mainUrl/?s=$query"
-        val document = fetchPage(link).document
-
-        return document.select("div.listupd article").map { it.toSearchResult() }
+    private fun getType(t: String): TvType = when {
+        t.contains("Movie", true) -> TvType.AnimeMovie
+        t.contains("OVA", true) || t.contains("Special", true) -> TvType.OVA
+        else -> TvType.Anime
     }
 
     override suspend fun load(url: String): LoadResponse {
-        val document = fetchPage(url).document
+        var pageUrl = url
+        var document = getDoc(url)
 
-        val title =
-            document.selectFirst("h1.entry-title")
-                ?.text()
-                .toString()
-                .replace("Subtitle Indonesia", "")
-                .trim()
-        val poster = document.selectFirst("div.entry-content > img")?.attr("src")
-        val type = getType(document.select("tbody th:contains(Tipe)").next().text().lowercase())
-        val year = document.select("tbody th:contains(Dirilis)").next().text().trim().toIntOrNull()
+        // Kartu "Episode Terbaru" mengarah ke halaman episode: lompat ke halaman anime
+        if (document.selectFirst("ul.daftar") == null) {
+            document.selectFirst("a.breadcrumb-link[href*=/anime/]")?.attr("href")?.let {
+                pageUrl = fixUrl(it)
+                document = getDoc(pageUrl)
+            }
+        }
 
-        // --- Corrected Episode Mapping ---
-        val episodes =
-            document.select("ul.daftar > li") // Assuming this is your episode list selector
-                .mapNotNull { episodeElement -> // Use mapNotNull to safely skip if data is missing
-                    val anchor = episodeElement.selectFirst("a") ?: return@mapNotNull null
-                    val episodeLink = fixUrl(anchor.attr("href"))
-                    val episodeName = anchor.text()
+        fun info(label: String): Element? =
+            document.select("div.serial-info table th")
+                .firstOrNull { it.text().startsWith(label, true) }
+                ?.nextElementSibling()
 
-                    val episodeNumber =
-                        // Renamed from 'episode' to avoid confusion with property name
-                        Regex("Episode\\s?(\\d+)")
-                            .find(episodeName)
-                            ?.groupValues
-                            ?.getOrNull(1) // IMPORTANT: Group 1 for the number
-                            ?.toIntOrNull()
+        val title = document.selectFirst("h1.entry-title")?.text()
+            ?.replace("Subtitle Indonesia", "")?.trim()
+            ?: throw ErrorLoadingException("Judul tidak ditemukan")
+        val poster = fixUrlNull(document.selectFirst("div.serial-info > img")?.attr("src"))
+        val type = getType(info("Tipe")?.text().orEmpty())
+        val year = info("Dirilis")?.text()?.let { Regex("""\d{4}""").find(it)?.value?.toIntOrNull() }
+        val plot = document.selectFirst("div.serial-info")?.children()
+            ?.takeWhile { it.tagName() != "h2" }
+            ?.filter { it.tagName() == "p" }
+            ?.joinToString("\n\n") { it.text() }
+            ?.trim()
 
-                    newEpisode(episodeLink) { // 'episodeLink' is the 'data' argument
-                        this.name = episodeName       // Set the 'name' property
-                        this.episode = episodeNumber  // Set the 'episode' property (the number)
-                    }
-                }
-                .reversed()
-        // --- End Corrected Episode Mapping ---
+        val episodes = document.select("ul.daftar > li > a").map { a ->
+            val label = a.text()
+            newEpisode(fixUrl(a.attr("href"))) {
+                name = label.replace("Subtitle Indonesia", "").trim()
+                episode = Regex("""Episode\s+(\d+)""").find(label)?.groupValues?.get(1)?.toIntOrNull()
+            }
+        }.reversed()
 
         val tracker = APIHolder.getTracker(listOf(title), TrackerType.getTypes(type), year, true)
 
-        return newAnimeLoadResponse(title, url, type) {
+        return newAnimeLoadResponse(title, pageUrl, type) {
             posterUrl = tracker?.image ?: poster
             backgroundPosterUrl = tracker?.cover
             this.year = year
             addEpisodes(DubStatus.Subbed, episodes)
-            showStatus =
-                getStatus(document.select("tbody th:contains(Status)").next().text().trim())
-            plot = document.selectFirst("div.entry-content > p")?.text()
-            this.tags =
-                document.select("tbody th:contains(Genre)").next().select("a").map { it.text() }
+            showStatus = if (info("Status")?.text()?.contains("Ongoing", true) == true)
+                ShowStatus.Ongoing else ShowStatus.Completed
+            this.plot = plot
+            tags = info("Genre")?.select("a")?.map { it.text() }
             addMalId(tracker?.malId)
             addAniListId(tracker?.aniId?.toIntOrNull())
         }
     }
 
+    // Semua server sudah ada di HTML: <option data-em="base64 dari <iframe>">
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ): Boolean {
+        val options = getDoc(data).select("select.mirror option[data-em]")
+        if (options.isEmpty()) throw ErrorLoadingException("Daftar server tidak ditemukan")
 
-        val document = fetchPage(data).document
-
-        document.select(".mobius > .mirror > option").amap {
-            safeApiCall {
-                val iframe =
-                    fixUrl(
-                        Jsoup.parse(base64Decode(it.attr("data-em")))
-                            .select("iframe")
-                            .attr("src")
-                    )
-                val quality = getIndexQuality(it.text())
-                when {
-                    iframe.startsWith("$mainUrl/utils/player/arch/") ||
-                            iframe.startsWith("$mainUrl/utils/player/race/") ->
-                        fetchPage(iframe, ref = data).document.select("source").attr("src")
-                            .let { link ->
-                                val source =
-                                    when {
-                                        iframe.contains("/arch/") -> "Arch"
-                                        iframe.contains("/race/") -> "Race"
-                                        else -> this.name
-                                    }
-                                callback.invoke(
-                                    newExtractorLink(
-                                        source,
-                                        source,
-                                        link,
-                                    ) {
-                                        this.referer = mainUrl
-                                        this.quality = getIndexQuality(it.text())
-                                    }
-                                )
-                            }
-                    //                    skip for now
-                    //                    iframe.startsWith("$mainUrl/utils/player/fichan/") -> ""
-                    //                    iframe.startsWith("$mainUrl/utils/player/blogger/") -> ""
-                    iframe.startsWith("https://aghanim.xyz/tools/redirect/") -> {
-                        val link =
-                            "https://rasa-cintaku-semakin-berantai.xyz/v/${
-                                iframe.substringAfter("id=").substringBefore("&token")
-                            }"
-                        loadFixedExtractor(link, quality, mainUrl, subtitleCallback, callback)
-                    }
-
-                    iframe.startsWith("$mainUrl/utils/player/framezilla/") ||
-                            iframe.startsWith("https://uservideo.xyz") -> {
-                        fetchPage(iframe, ref = data).document.select("iframe").attr("src").let { link
-                            ->
-                            loadFixedExtractor(
-                                fixUrl(link),
-                                quality,
-                                mainUrl,
-                                subtitleCallback,
-                                callback
-                            )
-                        }
-                    }
-
-                    else -> {
-                        loadFixedExtractor(iframe, quality, mainUrl, subtitleCallback, callback)
-                    }
-                }
-            }
+        var found = false
+        val send: (ExtractorLink) -> Unit = {
+            found = true
+            callback(it)
         }
 
-        return true
+        options.toList().amap { option ->
+            try {
+                val iframe = Jsoup.parse(base64Decode(option.attr("data-em")))
+                    .selectFirst("iframe")?.attr("src") ?: return@amap
+                val label = option.text().trim()
+                val quality = Regex("""(\d{3,4})p""").find(label)
+                    ?.groupValues?.get(1)?.toIntOrNull() ?: Qualities.Unknown.value
+                handleServer(fixUrl(iframe), label, quality, data, subtitleCallback, send)
+            } catch (_: Exception) {
+                // server ini gagal, lanjut ke yang lain
+            }
+        }
+        return found
     }
 
-    private fun getIndexQuality(str: String?): Int {
-        return Regex("(\\d{3,4})[pP]").find(str ?: "")?.groupValues?.getOrNull(1)?.toIntOrNull()
-            ?: Qualities.Unknown.value
-    }
+    private fun query(url: String, key: String): String? =
+        URI(url).rawQuery?.split("&")
+            ?.firstOrNull { it.startsWith("$key=") }
+            ?.substringAfter("=")
 
-    private suspend fun loadFixedExtractor(
-        url: String,
+    private suspend fun direct(
+        link: String,
+        label: String,
         quality: Int,
-        referer: String? = null,
+        referer: String,
+        callback: (ExtractorLink) -> Unit
+    ) {
+        val type = if (link.contains(".m3u8")) ExtractorLinkType.M3U8 else ExtractorLinkType.VIDEO
+        callback(
+            newExtractorLink(name, "$name $label", link, type) {
+                this.referer = referer
+                this.quality = quality
+            }
+        )
+    }
+
+    private suspend fun handleServer(
+        url: String,
+        label: String,
+        quality: Int,
+        episodeUrl: String,
         subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
-        loadExtractor(url, referer, subtitleCallback) { link ->
-            CoroutineScope(Dispatchers.IO).launch {
-                callback.invoke(
-                    newExtractorLink(
-                        name,
-                        name,
-                        link.url,
-                    ) {
-                        this.referer = link.referer
-                        this.type = link.type
-                        this.extractorData = link.extractorData
-                        this.headers = link.headers
-                    }
-                )
+        when {
+            // Tidak bisa diputar di luar browser (terenkripsi / pakai captcha)
+            listOf("abyssplayer", "/player/mega/", "vikingfile", "buzzheavier")
+                .any { url.contains(it) } -> return
+
+            // pixeldrain & dropbox: link asli ada di parameter url=
+            url.contains("/utils/player/popup/") -> {
+                val target = URLDecoder.decode(query(url, "url") ?: return, "UTF-8")
+                val id = target.substringBefore("?").trimEnd('/').substringAfterLast("/")
+                when {
+                    target.contains("pixeldrain.com/u/") ->
+                        direct("https://pixeldrain.com/api/file/$id", label, quality, "", callback)
+                    target.contains("pixeldrain.com/d/") ->
+                        direct("https://pixeldrain.com/api/filesystem/$id", label, quality, "", callback)
+                    target.contains("dropbox.com") ->
+                        direct(target.replace("dl=0", "dl=1"), label, quality, "", callback)
+                }
+            }
+
+            // framezilla: alamat embed asli ada di bsrc= (base64)
+            url.contains("/framezilla/") -> {
+                val bsrc = URLDecoder.decode(query(url, "bsrc") ?: return, "UTF-8")
+                val target = base64Decode(bsrc)
+                val fixed = if (target.startsWith("//")) "https:$target" else target
+                if (fixed.contains("/player/mega/")) return
+                loadExtractor(fixed, "$mainUrl/", subtitleCallback, callback)
+            }
+
+            url.contains("my3cloud.com") -> {
+                if (!loadExtractor(url, "$mainUrl/", subtitleCallback, callback)) {
+                    val id = url.substringAfterLast("/")
+                    loadExtractor("https://dood.li/e/$id", "$mainUrl/", subtitleCallback, callback)
+                }
+            }
+
+            // yourupload, mp4upload, mixdrop, lokal, kamado
+            else -> if (!scrapeEmbed(url, label, quality, episodeUrl, callback)) {
+                loadExtractor(url, "$mainUrl/", subtitleCallback, callback)
             }
         }
+    }
 
-        fun getIndexQuality(str: String): Int {
-            return Regex("(\\d{3,4})[pP]").find(str)?.groupValues?.getOrNull(1)?.toIntOrNull()
-                ?: Qualities.Unknown.value
+    private suspend fun scrapeEmbed(
+        url: String,
+        label: String,
+        quality: Int,
+        episodeUrl: String,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val res = app.get(url, referer = episodeUrl, cookies = mapOf("_as_ipin_ct" to "ID"))
+        val html = res.text
+        val script = if (html.contains("eval(function(p,a,c,k,e,d)")) {
+            try { getAndUnpack(html) } catch (_: Exception) { html }
+        } else html
+        val text = "$html\n$script".replace("\\/", "/")
+
+        val patterns = listOf(
+            """wurl\s*=\s*"([^"]+)"""",
+            """property=["']og:video["']\s+content=["']([^"']+)["']""",
+            """<(?:video|source)[^>]*\ssrc=["']([^"']+)["']""",
+            """(?:file|src)\s*:\s*["']([^"']+\.(?:mp4|m3u8)[^"']*)["']"""
+        )
+        val link = patterns.firstNotNullOfOrNull { Regex(it).find(text)?.groupValues?.get(1) }
+            ?: return false
+
+        val origin = URI(res.url).let { "${it.scheme}://${it.host}" }
+        val full = when {
+            link.startsWith("http") -> link
+            link.startsWith("//") -> "https:$link"
+            link.startsWith("/") -> "$origin$link"
+            else -> return false
         }
+        direct(full, label, quality, "$origin/", callback)
+        return true
     }
 }
