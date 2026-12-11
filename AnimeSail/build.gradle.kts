@@ -1,5 +1,5 @@
 // use an integer for version numbers
-version = 16
+version = 17
 
 cloudstream {
     language = "id"
@@ -22,5 +22,5 @@ cloudstream {
         "OVA",
     )
 
-    iconUrl = "https://www.google.com/s2/favicons?domain=154.26.137.28&sz=%size%"
+    iconUrl = "https://www.google.com/s2/favicons?domain=anisail.com&sz=%size%"
 }
