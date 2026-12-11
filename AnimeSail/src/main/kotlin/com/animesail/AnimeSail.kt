@@ -155,7 +155,7 @@ class AnimeSail : MainAPI() {
                 val label = option.text().trim()
                 val quality = Regex("""(\d{3,4})p""").find(label)
                     ?.groupValues?.get(1)?.toIntOrNull() ?: Qualities.Unknown.value
-                handleServer(fixUrl(iframe), label, quality, data) { links.add(it) }
+                handleServer(fixUrl(iframe), label, quality, data, subtitleCallback) { links.add(it) }
             } catch (_: Exception) {
                 // server ini gagal, lanjut ke yang lain
             }
@@ -190,15 +190,17 @@ class AnimeSail : MainAPI() {
         )
     }
 
-    // Hanya server yang terbukti jalan: mixdrop, mp4upload, yourupload, pixeldrain
+    // Server yang dipakai: mixdrop, mp4upload, yourupload, pixeldrain, acefile
     private suspend fun handleServer(
         url: String,
         label: String,
         quality: Int,
         episodeUrl: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
         callback: (ExtractorLink) -> Unit
     ) {
         when {
+            // pixeldrain: link asli ada di parameter url=
             url.contains("/utils/player/popup/") -> {
                 val target = URLDecoder.decode(query(url, "url") ?: return, "UTF-8")
                 if (!target.contains("pixeldrain.com")) return
@@ -207,20 +209,74 @@ class AnimeSail : MainAPI() {
                 direct("https://pixeldrain.com/api/$api/$id", label, quality, "", callback)
             }
 
-            url.contains("miiiixdrop") || url.contains("mixdrop") ||
-                url.contains("mp4upload.com") || url.contains("yourupload.com") ->
-                scrapeEmbed(url, label, quality, episodeUrl, callback)
+            // acefile: alamat asli ada di bsrc= (base64); mega juga lewat sini, dilewati
+            url.contains("/framezilla/") -> {
+                val bsrc = URLDecoder.decode(query(url, "bsrc") ?: return, "UTF-8")
+                var target = base64Decode(bsrc)
+                if (target.startsWith("//")) target = "https:$target"
+                if (target.contains("acefile.co/player")) {
+                    acefile(target, label, quality, subtitleCallback, callback)
+                }
+            }
+
+            url.contains("mixdrop") || url.contains("mp4upload.com") ||
+                url.contains("yourupload.com") ->
+                scrapeEmbed(url, label, quality, episodeUrl, subtitleCallback, callback)
         }
+    }
+
+    // AceFile: halaman player cuma pembungkus. Video aslinya ada di
+    // /local/<id>?key=<nfck> (utama) atau /files/copy_page/<id> (cadangan)
+    private suspend fun acefile(
+        playerUrl: String,
+        label: String,
+        quality: Int,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val res = app.get(playerUrl, referer = "$mainUrl/")
+        val html = res.text
+        val origin = URI(res.url).let { "${it.scheme}://${it.host}" }
+        val unpacked = if (html.contains("eval(function(p,a,c,k,e,d)")) {
+            try { getAndUnpack(html) } catch (_: Exception) { html }
+        } else html
+
+        val key = Regex("""nfck\s*=\s*\\?"([0-9a-f]+)""").find(unpacked)?.groupValues?.get(1)
+        val localId = Regex("""\\?"id\\?"\s*:\s*\\?"(\d+)\\?"\s*,\s*\\?"code""")
+            .find(unpacked)?.groupValues?.get(1)
+
+        val candidates = mutableListOf<String>()
+        if (key != null && localId != null) candidates.add("$origin/local/$localId?key=$key")
+        Jsoup.parse(html).selectFirst("li[data-holder=default]")?.attr("data-video")
+            ?.takeIf { it.isNotBlank() }
+            ?.let { candidates.add(if (it.startsWith("http")) it else "$origin$it") }
+
+        for (c in candidates) {
+            try {
+                // Kalau langsung berupa file video, pakai URL-nya apa adanya
+                val probe = app.get(c, referer = playerUrl, headers = mapOf("Range" to "bytes=0-1"))
+                val type = probe.headers["Content-Type"].orEmpty()
+                if (type.startsWith("video") || type.contains("octet-stream")) {
+                    direct(c, label, quality, "$origin/", callback)
+                    return true
+                }
+                if (scrapeEmbed(c, label, quality, playerUrl, subtitleCallback, callback)) return true
+            } catch (_: Exception) {
+            }
+        }
+        return false
     }
 
     private suspend fun scrapeEmbed(
         url: String,
         label: String,
         quality: Int,
-        episodeUrl: String,
-        callback: (ExtractorLink) -> Unit
+        referer: String,
+        subtitleCallback: (SubtitleFile) -> Unit,
+        callback: (ExtractorLink) -> Unit,
+        depth: Int = 0
     ): Boolean {
-        val res = app.get(url, referer = episodeUrl, cookies = mapOf("_as_ipin_ct" to "ID"))
+        val res = app.get(url, referer = referer, cookies = mapOf("_as_ipin_ct" to "ID"))
         val html = res.text
         val script = if (html.contains("eval(function(p,a,c,k,e,d)")) {
             try { getAndUnpack(html) } catch (_: Exception) { html }
@@ -231,12 +287,32 @@ class AnimeSail : MainAPI() {
             """wurl\s*=\s*"([^"]+)"""",
             """property=["']og:video["']\s+content=["']([^"']+)["']""",
             """<(?:video|source)[^>]*\ssrc=["']([^"']+)["']""",
-            """(?:file|src)\s*:\s*["']([^"']+\.(?:mp4|m3u8)[^"']*)["']"""
+            """["']?(?:file|src|source|url)["']?\s*[:=]\s*["']([^"']+\.(?:mp4|m3u8)[^"']*)["']""",
+            """((?:https?:)?//[^"'\s\\<>]+\.(?:m3u8|mp4)[^"'\s\\<>]*)"""
         )
         val link = patterns.firstNotNullOfOrNull { Regex(it).find(text)?.groupValues?.get(1) }
-            ?: return false
-
         val origin = URI(res.url).let { "${it.scheme}://${it.host}" }
+
+        if (link == null) {
+            // player yang membungkus player lain: ikuti iframe satu tingkat
+            if (depth < 1) {
+                val inner = Jsoup.parse(html).selectFirst("iframe[src]")?.attr("src")
+                if (!inner.isNullOrBlank()) {
+                    val innerUrl = when {
+                        inner.startsWith("http") -> inner
+                        inner.startsWith("//") -> "https:$inner"
+                        inner.startsWith("/") -> "$origin$inner"
+                        else -> return false
+                    }
+                    if (scrapeEmbed(innerUrl, label, quality, res.url, subtitleCallback, callback, depth + 1)) {
+                        return true
+                    }
+                    return loadExtractor(innerUrl, "$origin/", subtitleCallback, callback)
+                }
+            }
+            return false
+        }
+
         val full = when {
             link.startsWith("http") -> link
             link.startsWith("//") -> "https:$link"
